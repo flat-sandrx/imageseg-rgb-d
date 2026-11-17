@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Callable, List, Optional, Sequence, Type, Union
 
+import torch
 import torch.nn as nn
 from torch import Tensor
 
@@ -114,3 +115,154 @@ class Bottleneck(nn.Module):
         out = out + identity
         out = self.relu(out)
         return out
+
+BlockType = Type[Union[BasicBlock, Bottleneck]]
+
+class ResNet(nn.Module):
+    """Stem + 4 residual stages. Optionally ends with avg-pool + FC."""
+
+    def __init__(
+        self,
+        block: BlockType,
+        layers: Sequence[int],
+        in_channels: int = 3,
+        include_head: bool = False,
+        num_classes: Optional[int] = None,
+        norm_layer: Optional[Callable[..., nn.Module]] = None,
+    ) -> None:
+        super().__init__()
+        if include_head and num_classes is None:
+            raise ValueError("num_classes is required when include_head=True")
+        if norm_layer is None:
+            norm_layer = nn.BatchNorm2d
+        self._norm_layer = norm_layer
+        self.include_head = include_head
+
+        self.inplanes = 64
+
+        self.conv1 = nn.Conv2d(
+            in_channels, self.inplanes, kernel_size=7, stride=2, padding=3, bias=False
+        )
+        self.bn1 = norm_layer(self.inplanes)
+        self.relu = nn.ReLU(inplace=True)
+        self.maxpool = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+
+        self.layer1 = self._make_layer(block, 64, layers[0], stride=1)
+        self.layer2 = self._make_layer(block, 128, layers[1], stride=2)
+        self.layer3 = self._make_layer(block, 256, layers[2], stride=2)
+        self.layer4 = self._make_layer(block, 512, layers[3], stride=2)
+
+        self.out_channels = [
+            64 * block.expansion,
+            128 * block.expansion,
+            256 * block.expansion,
+            512 * block.expansion,
+        ]
+
+        if include_head:
+            assert num_classes is not None
+            self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+            self.fc = nn.Linear(512 * block.expansion, num_classes)
+
+        self._init_weights()
+
+    def _make_layer(
+        self,
+        block: BlockType,
+        planes: int,
+        blocks: int,
+        stride: int = 1,
+    ) -> nn.Sequential:
+        norm_layer = self._norm_layer
+        downsample = None
+
+        if stride != 1 or self.inplanes != planes * block.expansion:
+            downsample = nn.Sequential(
+                conv1x1(self.inplanes, planes * block.expansion, stride),
+                norm_layer(planes * block.expansion),
+            )
+
+        layers: List[nn.Module] = [
+            block(
+                self.inplanes,
+                planes,
+                stride=stride,
+                downsample=downsample,
+                norm_layer=norm_layer,
+            )
+        ]
+        self.inplanes = planes * block.expansion
+        for _ in range(1, blocks):
+            layers.append(block(self.inplanes, planes, norm_layer=norm_layer))
+        return nn.Sequential(*layers)
+
+    def _init_weights(self) -> None:
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
+            elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+
+    def forward(self, x: Tensor) -> Tensor:
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = self.relu(x)
+        x = self.maxpool(x)
+
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.layer4(x)
+
+        if not self.include_head:
+            return x
+
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+        x = self.fc(x)
+        return x
+
+
+_VARIANTS: dict[str, tuple[BlockType, list[int]]] = {
+    "resnet18": (BasicBlock, [2, 2, 2, 2]),
+    "resnet34": (BasicBlock, [3, 4, 6, 3]),
+    "resnet50": (Bottleneck, [3, 4, 6, 3]),
+}
+
+
+def build_resnet(
+    name: str,
+    in_channels: int = 3,
+    include_head: bool = False,
+    num_classes: Optional[int] = None,
+    norm_layer: Optional[Callable[..., nn.Module]] = None,
+) -> ResNet:
+    """Build a named ResNet variant (resnet18, resnet34, resnet50)."""
+    key = name.lower().replace("-", "").replace("_", "")
+    if key not in _VARIANTS:
+        raise ValueError(
+            f"Unknown ResNet variant '{name}'. "
+            f"Choose from: {', '.join(_VARIANTS)}"
+        )
+    block, layers = _VARIANTS[key]
+    return ResNet(
+        block,
+        layers,
+        in_channels=in_channels,
+        include_head=include_head,
+        num_classes=num_classes,
+        norm_layer=norm_layer,
+    )
+
+
+def resnet18(in_channels: int = 3, **kwargs) -> ResNet:
+    return build_resnet("resnet18", in_channels=in_channels, **kwargs)
+
+
+def resnet34(in_channels: int = 3, **kwargs) -> ResNet:
+    return build_resnet("resnet34", in_channels=in_channels, **kwargs)
+
+
+def resnet50(in_channels: int = 3, **kwargs) -> ResNet:
+    return build_resnet("resnet50", in_channels=in_channels, **kwargs)
