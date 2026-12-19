@@ -31,4 +31,5 @@ sympy==1.14.0
 torch==2.14.1+cu126
 torchvision==0.29.1+cu126
 triton==3.8.0
+tqdm==4.70.1
 typing-extensions==4.16.0

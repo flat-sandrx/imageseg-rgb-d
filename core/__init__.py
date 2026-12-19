@@ -1,5 +1,13 @@
 """RGB-D image segmentation models and data utilities."""
 
+from .dataset import (
+    DEFAULT_IMAGE_SIZE,
+    IGNORE_INDEX,
+    RGBDAugment,
+    SUNRGBDDataset,
+    make_sunrgbd_dataloader,
+    make_sunrgbd_loaders,
+)
 from .rednet import RedNet, RedNetDecoder, RedNetEncoder, TransBasicBlock
 from .resnet import (
     BasicBlock,
@@ -15,13 +23,19 @@ from .resnet import (
 __all__ = [
     "BasicBlock",
     "Bottleneck",
+    "DEFAULT_IMAGE_SIZE",
+    "IGNORE_INDEX",
     "RedNet",
     "RedNetDecoder",
     "RedNetEncoder",
     "ResNet",
+    "RGBDAugment",
+    "SUNRGBDDataset",
     "TransBasicBlock",
     "build_resnet",
     "load_imagenet_weights",
+    "make_sunrgbd_dataloader",
+    "make_sunrgbd_loaders",
     "resnet18",
     "resnet34",
     "resnet50",
