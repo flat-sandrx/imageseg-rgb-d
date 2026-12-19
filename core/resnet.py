@@ -7,6 +7,7 @@ from typing import Callable, List, Optional, Sequence, Type, Union
 import torch
 import torch.nn as nn
 from torch import Tensor
+from torchvision.models import get_model_weights
 
 
 def conv3x3(in_planes: int, out_planes: int, stride: int = 1) -> nn.Conv2d:
@@ -204,6 +205,16 @@ class ResNet(nn.Module):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
 
+    def forward_stem(self, x: Tensor) -> Tensor:
+        """conv1 + bn + relu. Output is at 1/2 resolution."""
+        return self.relu(self.bn1(self.conv1(x)))
+
+    def forward_layer(self, i: int, x: Tensor) -> Tensor:
+        """Run residual stage `i` (1..4). Stage 1 applies the max-pool first."""
+        if i == 1:
+            x = self.maxpool(x)
+        return getattr(self, f"layer{i}")(x)
+
     def forward(self, x: Tensor) -> Tensor:
         x = self.conv1(x)
         x = self.bn1(x)
@@ -266,3 +277,20 @@ def resnet34(in_channels: int = 3, **kwargs) -> ResNet:
 
 def resnet50(in_channels: int = 3, **kwargs) -> ResNet:
     return build_resnet("resnet50", in_channels=in_channels, **kwargs)
+
+
+def load_imagenet_weights(model: ResNet, name: str) -> None:
+    """Load torchvision's ImageNet weights into `model` (no fc layer)."""
+    key = name.lower().replace("-", "").replace("_", "")
+    state = get_model_weights(key).DEFAULT.get_state_dict(progress=True)
+    state = {k: v for k, v in state.items() if not k.startswith("fc.")}
+
+    # conv1 was trained on 3 channels. For another channel count, collapse
+    # the 3 input kernels into their mean and repeat it.
+    n = model.conv1.in_channels
+    if n != 3:
+        w = state["conv1.weight"]                      # (64, 3, 7, 7)
+        state["conv1.weight"] = w.mean(dim=1, keepdim=True).repeat(1, n, 1, 1) * 3 / n
+
+    model.load_state_dict(state)
+
