@@ -1,0 +1,213 @@
+"""CLI for training RedNet on SUN RGB-D."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import random
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.optim.lr_scheduler import LambdaLR
+
+_ROOT = Path(__file__).resolve().parent.parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from core import (
+    DEFAULT_IMAGE_SIZE,
+    IGNORE_INDEX,
+    RedNet,
+    make_sunrgbd_loaders,
+    median_frequency_weights,
+)
+from train.trainer import Trainer
+
+_DEFAULT_DATA = _ROOT / "dataset" / "SUN_RGBD-master"
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Train RedNet on SUN RGB-D with Trainer."
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=_DEFAULT_DATA,
+        help="SUN RGB-D root (default: dataset/SUN_RGBD-master)",
+    )
+    parser.add_argument(
+        "--backbone",
+        choices=("resnet18", "resnet34", "resnet50"),
+        default="resnet50",
+        help="encoder backbone (default: resnet50)",
+    )
+    parser.add_argument(
+        "--num-classes",
+        type=int,
+        choices=(13, 37),
+        default=37,
+        help="label set (default: 37)",
+    )
+    parser.add_argument("--epochs", type=int, default=1500)
+    parser.add_argument("--batch-size", type=int, default=5)
+    parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--momentum", type=float, default=0.9)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument(
+        "--lr-decay-rate",
+        type=float,
+        default=0.8,
+        help="multiply lr by this every --lr-epoch-per-decay epochs",
+    )
+    parser.add_argument("--lr-epoch-per-decay", type=int, default=100)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument(
+        "--device",
+        default="auto",
+        help="cuda, cpu, or auto (default: auto)",
+    )
+    parser.add_argument(
+        "--pretrained",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="load ImageNet encoder weights (default: true)",
+    )
+    parser.add_argument(
+        "--class-weights",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="median-frequency CE weights from the train labels (default: true)",
+    )
+    parser.add_argument(
+        "--patience",
+        type=int,
+        default=5,
+        help="early-stop after this many epochs without val improvement; 0 disables",
+    )
+    parser.add_argument("--min-delta", type=float, default=1e-3)
+    parser.add_argument(
+        "--max-grad-norm",
+        type=float,
+        default=None,
+        help="clip gradient norm if set",
+    )
+    parser.add_argument(
+        "--amp",
+        action="store_true",
+        help="bf16 autocast on CUDA",
+    )
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=None,
+        help="checkpoint and metrics directory (default: runs/rednet-<backbone>)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> float:
+    args = parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
+    if args.seed is not None:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(args.seed)
+
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
+    out_dir = args.out_dir or (_ROOT / "runs" / f"rednet-{args.backbone}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = out_dir / "best.pt"
+    metrics_path = out_dir / "metrics.json"
+
+    train_data, val_data = make_sunrgbd_loaders(
+        root=args.data_dir,
+        batch_size=args.batch_size,
+        num_workers=args.workers,
+        num_classes=args.num_classes,
+        image_size=DEFAULT_IMAGE_SIZE,
+    )
+    model = RedNet(
+        name=args.backbone,
+        num_classes=args.num_classes,
+        pretrained=args.pretrained,
+    )
+    class_weight = None
+    if args.class_weights:
+        logging.info("computing median-frequency class weights")
+        class_weight = median_frequency_weights(
+            root=args.data_dir,
+            num_classes=args.num_classes,
+            image_size=DEFAULT_IMAGE_SIZE,
+        )
+    optimizer = torch.optim.SGD(
+        model.parameters(),
+        lr=args.lr,
+        momentum=args.momentum,
+        weight_decay=args.weight_decay,
+    )
+    steps_per_epoch = max(len(train_data), 1)
+    decay_steps = max(args.lr_epoch_per_decay, 1) * steps_per_epoch
+    scheduler = LambdaLR(
+        optimizer,
+        lr_lambda=lambda step: args.lr_decay_rate ** (step // decay_steps),
+    )
+    patience = None if args.patience <= 0 else args.patience
+    autocast_dtype = torch.bfloat16 if args.amp and device.type == "cuda" else None
+    trainer = Trainer(
+        optimizer=optimizer,
+        scheduler=scheduler,
+        device=device,
+        max_grad_norm=args.max_grad_norm,
+        autocast_dtype=autocast_dtype,
+        patience=patience,
+        min_delta=args.min_delta,
+    )
+
+    def save_best(trained: torch.nn.Module) -> None:
+        torch.save(
+            {
+                "model": trained.state_dict(),
+                "epoch": trainer.epoch,
+                "best_val_loss": trainer.best_val_loss,
+                "backbone": args.backbone,
+                "num_classes": args.num_classes,
+            },
+            ckpt_path,
+        )
+        logging.info("saved %s", ckpt_path)
+
+    logging.info(
+        "training %s on %s (%s train / %s val batches)",
+        args.backbone,
+        device,
+        len(train_data),
+        len(val_data),
+    )
+    best = trainer(
+        model,
+        train_data,
+        val_data,
+        epochs=args.epochs,
+        model_save=save_best,
+        metrics_path=metrics_path,
+        ignore_index=IGNORE_INDEX,
+        class_weight=class_weight,
+    )
+    logging.info("best val loss %s", best)
+    return best
+
+
+if __name__ == "__main__":
+    main()

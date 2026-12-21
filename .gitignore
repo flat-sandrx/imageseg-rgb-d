@@ -1,6 +1,9 @@
 # dataset
 dataset/
 
+# training artifacts
+runs/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
