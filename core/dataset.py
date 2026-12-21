@@ -241,6 +241,50 @@ class SUNRGBDDataset(Dataset[dict[str, Tensor]]):
         return {"rgb": rgb_t, "depth": depth_t, "label": label_t}
 
 
+def median_frequency_weights(
+    root: str | Path = _DEFAULT_ROOT,
+    num_classes: int = 37,
+    split: Split = "train",
+    split_file: str | Path | None = None,
+    image_size: Sequence[int] = DEFAULT_IMAGE_SIZE,
+) -> Tensor:
+    """Median-frequency class weights from SUN RGB-D labels.
+
+    freq[c] is pixels of class c divided by pixels in images that contain c.
+    weight[c] = median(freq) / freq[c]. Absent classes get weight 0.
+    """
+    dataset = SUNRGBDDataset(
+        root=root,
+        split=split,
+        num_classes=num_classes,
+        image_size=image_size,
+        split_file=split_file,
+        augment=False,
+    )
+    height, width = dataset.image_size
+    counts = np.zeros(num_classes, dtype=np.int64)
+    image_pixels = np.zeros(num_classes, dtype=np.int64)
+    for _, _, label_path in dataset.samples:
+        with Image.open(label_path) as image:
+            label = image.resize((width, height), Image.NEAREST)
+        label_np = np.asarray(label, dtype=np.int32)
+        valid = (label_np > 0) & (label_np <= num_classes)
+        class_counts = np.bincount(
+            label_np[valid].astype(np.int64) - 1, minlength=num_classes
+        )
+        counts += class_counts
+        image_pixels[class_counts > 0] += label_np.size
+
+    present = image_pixels > 0
+    if not np.any(present):
+        raise RuntimeError(f"no labeled pixels in {dataset.split_file}")
+    freq = np.zeros(num_classes, dtype=np.float64)
+    freq[present] = counts[present] / image_pixels[present]
+    weights = np.zeros(num_classes, dtype=np.float32)
+    weights[present] = (np.median(freq[present]) / freq[present]).astype(np.float32)
+    return torch.from_numpy(weights)
+
+
 def make_sunrgbd_dataloader(
     root: str | Path = _DEFAULT_ROOT,
     split: Split = "train",
