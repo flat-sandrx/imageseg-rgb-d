@@ -13,8 +13,8 @@ set -eo pipefail
 BACKBONE=${BACKBONE:-resnet50}
 REPO=${PBS_O_WORKDIR}
 RESULTS=${REPO}/runs/rednet-${BACKBONE}
-DATA_SRC=${REPO}/dataset/SUN_RGBD-master
-DATA=${SCRATCHDIR}/SUN_RGBD-master
+DATA_SRC=${REPO}/dataset/SUN_RGBD
+DATA=${SCRATCHDIR}/SUN_RGBD
 
 # clean scratch on exit; metrics/checkpoint/log are written under REPO
 trap 'clean_scratch 2>/dev/null || rm -rf "${SCRATCHDIR:?}"/*' EXIT
