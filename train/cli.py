@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import random
 import sys
@@ -20,6 +21,7 @@ from core import (
     DEFAULT_IMAGE_SIZE,
     IGNORE_INDEX,
     RedNet,
+    make_sunrgbd_dataloader,
     make_sunrgbd_loaders,
     median_frequency_weights,
 )
@@ -84,10 +86,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--patience",
         type=int,
-        default=5,
-        help="early-stop after this many epochs without val improvement; 0 disables",
+        default=20,
+        help="early-stop after this many epochs without improvement of --monitor; 0 disables",
     )
-    parser.add_argument("--min-delta", type=float, default=1e-3)
+    parser.add_argument(
+        "--monitor",
+        choices=("miou", "val_loss"),
+        default="miou",
+        help="metric for best checkpoint and early stopping (default: miou)",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue from <out-dir>/last.pt if it exists (fresh start otherwise)",
+    )
+    parser.add_argument(
+        "--skip-test",
+        action="store_true",
+        help="do not evaluate best.pt on the test split after training",
+    )
+    parser.add_argument(
+        "--min-delta",
+        type=float,
+        default=1e-3,
+        help="minimum improvement of --monitor (mIoU is in [0, 1])",
+    )
     parser.add_argument(
         "--max-grad-norm",
         type=float,
@@ -129,6 +152,7 @@ def main(argv: list[str] | None = None) -> float:
     out_dir = args.out_dir or (_ROOT / "runs" / f"rednet-{args.backbone}")
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / "best.pt"
+    last_path = out_dir / "last.pt"
     metrics_path = out_dir / "metrics.json"
 
     train_data, val_data = make_sunrgbd_loaders(
@@ -173,20 +197,52 @@ def main(argv: list[str] | None = None) -> float:
         autocast_dtype=autocast_dtype,
         patience=patience,
         min_delta=args.min_delta,
+        num_classes=args.num_classes,
+        monitor=args.monitor,
     )
 
+    def save_atomic(obj: dict, path: Path) -> None:
+        tmp = path.with_suffix(".tmp")
+        torch.save(obj, tmp)
+        tmp.replace(path)  # a job killed mid-write never leaves a corrupt checkpoint
+
     def save_best(trained: torch.nn.Module) -> None:
-        torch.save(
+        save_atomic(
             {
                 "model": trained.state_dict(),
                 "epoch": trainer.epoch,
                 "best_val_loss": trainer.best_val_loss,
+                "best_score": trainer.best_score,
+                "monitor": args.monitor,
                 "backbone": args.backbone,
                 "num_classes": args.num_classes,
             },
             ckpt_path,
         )
         logging.info("saved %s", ckpt_path)
+
+    def save_last(trained: torch.nn.Module) -> None:
+        save_atomic(
+            {
+                "model": trained.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "trainer": trainer.state_dict(),
+                "backbone": args.backbone,
+                "num_classes": args.num_classes,
+            },
+            last_path,
+        )
+
+    if args.resume and last_path.is_file():
+        state = torch.load(last_path, map_location="cpu", weights_only=False)
+        if state["backbone"] != args.backbone or state["num_classes"] != args.num_classes:
+            raise SystemExit(f"{last_path} was made for a different backbone/num-classes")
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        trainer.load_state_dict(state["trainer"])
+        logging.info("resumed from %s at epoch %s", last_path, trainer.epoch)
 
     logging.info(
         "training %s on %s (%s train / %s val batches)",
@@ -201,11 +257,37 @@ def main(argv: list[str] | None = None) -> float:
         val_data,
         epochs=args.epochs,
         model_save=save_best,
+        epoch_end=save_last,
         metrics_path=metrics_path,
         ignore_index=IGNORE_INDEX,
         class_weight=class_weight,
     )
-    logging.info("best val loss %s", best)
+    logging.info("best val loss %s, best %s %s", best, args.monitor, trainer.best_score)
+
+    if not args.skip_test and ckpt_path.is_file():
+        best_state = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        model.load_state_dict(best_state["model"])
+        test_data = make_sunrgbd_dataloader(
+            root=args.data_dir,
+            split="test",
+            batch_size=args.batch_size,
+            num_workers=args.workers,
+            num_classes=args.num_classes,
+            image_size=DEFAULT_IMAGE_SIZE,
+            augment=False,
+        )
+        test_loss, test_metrics = trainer.validate(
+            model, test_data, {"ignore_index": IGNORE_INDEX, "class_weight": class_weight}
+        )
+        test_metrics["loss"] = test_loss
+        test_metrics["epoch"] = best_state["epoch"]
+        (out_dir / "test_metrics.json").write_text(json.dumps(test_metrics, indent=2))
+        logging.info(
+            "test: pixel_acc %.4f mean_acc %.4f mIoU %.4f",
+            test_metrics["pixel_acc"],
+            test_metrics["mean_acc"],
+            test_metrics["miou"],
+        )
     return best
 
 
