@@ -1,34 +1,33 @@
 #!/bin/bash
-# Train RedNet on SUN RGB-D as a PBS job. Submit from the project root on the cluster:
+# Train RedNet on SUN RGB-D as a PBS job. Submit from the repo root on the cluster:
+#   qsub scripts/pbs_train.sh
 #   qsub -v BACKBONE=resnet34 scripts/pbs_train.sh
-#   qsub -v BACKBONE=resnet50,EXTRA="--epochs 100 --batch-size 8" scripts/pbs_train.sh
-# Re-submitting the same command resumes from runs/rednet-<backbone>/last.pt (--resume).
-# Optional vars: DATA (dataset root, default $PBS_O_WORKDIR/dataset/SUN_RGBD-master).
-# Prereqs (once, on the frontend): .venv built from requirements.txt, dataset copied,
-#   TORCH_HOME=$PWD/torch_cache python scripts/fetch_weights.py   (jobs have no internet)
+# Extra train flags can go in EXTRA, e.g. -v EXTRA="--epochs 5 --patience 0".
 #PBS -N rednet_train
 #PBS -q gpu
-#PBS -l walltime=12:00:00
-#PBS -l select=1:ncpus=4:ngpus=1:gpu_cap=sm_89:mem=24gb:scratch_local=40gb
+#PBS -l walltime=24:00:00
+#PBS -l select=1:ncpus=4:ngpus=1:gpu_cap=sm_80:gpu_mem=40gb:mem=16gb:scratch_local=20gb
 #PBS -m ae
 
 set -eo pipefail
-: "${BACKBONE:?set BACKBONE=resnet18|resnet34|resnet50 (qsub -v BACKBONE=...)}"
+BACKBONE=${BACKBONE:-resnet50}
 REPO=${PBS_O_WORKDIR}
-DATA=${DATA:-${REPO}/dataset/SUN_RGBD-master}
 RESULTS=${REPO}/runs/rednet-${BACKBONE}
+DATA_SRC=${REPO}/dataset/SUN_RGBD
+DATA=${SCRATCHDIR}/SUN_RGBD
 
-# always copy results out of scratch, even if the job is killed at the walltime
-trap 'mkdir -p "${RESULTS}"; cp -r "${SCRATCHDIR}/out/." "${RESULTS}/" || true; clean_scratch 2>/dev/null || rm -rf "${SCRATCHDIR:?}"/*' EXIT
+# clean scratch on exit; metrics/checkpoint/log are written under REPO
+trap 'clean_scratch 2>/dev/null || rm -rf "${SCRATCHDIR:?}"/*' EXIT
 
-mkdir -p "${SCRATCHDIR}/out"
-# chained jobs: pick up the previous run's checkpoints so --resume continues it
-if [ -f "${RESULTS}/last.pt" ]; then cp -r "${RESULTS}/." "${SCRATCHDIR}/out/"; fi
-cp -r "${DATA}" "${SCRATCHDIR}/data"      # dataset on fast local scratch
+# the environment lives in the shared home (built once with uv); data is copied to fast scratch
+mkdir -p "${RESULTS}"
+cp -r "${DATA_SRC}" "${SCRATCHDIR}/"
 cd "${REPO}"
-export TORCH_HOME="${REPO}/torch_cache"    # offline ImageNet weights
-source "${REPO}/.venv/bin/activate"
+export PATH="${PBS_O_HOME:-$HOME}/.local/bin:$PATH"
 nvidia-smi -L || true
 
-python -m train --backbone "${BACKBONE}" --data-dir "${SCRATCHDIR}/data" \
-    --out-dir "${SCRATCHDIR}/out" --workers 4 --amp --resume ${EXTRA:-}
+uv run python -m train --backbone "${BACKBONE}" --data-dir "${DATA}" \
+    --out-dir "${RESULTS}" --workers 4 --device cuda \
+    --amp --batch-size 5 --lr 2e-3 --epochs 1500 \
+    ${EXTRA:-} \
+    2>&1 | tee "${RESULTS}/train.log"
