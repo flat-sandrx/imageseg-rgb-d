@@ -131,6 +131,7 @@ class SUNRGBDDataset(Dataset[dict[str, Tensor]]):
         split_file: str | Path | None = None,
         scale_range: tuple[float, float] = (1.0, 1.4),
         transform: nn.Module | None = None,
+        indices: Sequence[int] | None = None,
     ) -> None:
         if num_classes not in (13, 37):
             raise ValueError(f"num_classes must be 13 or 37, got {num_classes}")
@@ -187,6 +188,10 @@ class SUNRGBDDataset(Dataset[dict[str, Tensor]]):
             )
         if not samples:
             raise RuntimeError(f"no samples listed in {self.split_file}")
+        if indices is not None:
+            samples = [samples[i] for i in indices]
+            if not samples:
+                raise RuntimeError("indices selected no samples")
         self.samples = samples
 
         missing = [path for path in self.samples[0] if not path.is_file()]
@@ -247,8 +252,9 @@ def median_frequency_weights(
     split: Split = "train",
     split_file: str | Path | None = None,
     image_size: Sequence[int] = DEFAULT_IMAGE_SIZE,
+    indices: Sequence[int] | None = None,
 ) -> Tensor:
-    """Median-frequency class weights from SUN RGB-D labels.
+    """Median-frequency class weights from SUN RGB-D labels (optionally a subset).
 
     freq[c] is pixels of class c divided by pixels in images that contain c.
     weight[c] = median(freq) / freq[c]. Absent classes get weight 0.
@@ -260,6 +266,7 @@ def median_frequency_weights(
         image_size=image_size,
         split_file=split_file,
         augment=False,
+        indices=indices,
     )
     height, width = dataset.image_size
     counts = np.zeros(num_classes, dtype=np.int64)
@@ -325,6 +332,24 @@ def make_sunrgbd_dataloader(
     )
 
 
+def holdout_indices(
+    root: str | Path = _DEFAULT_ROOT,
+    num_classes: int = 37,
+    val_size: int = 500,
+    seed: int = 0,
+) -> tuple[list[int], list[int]]:
+    """Deterministic (train_indices, val_indices) split of the train list.
+
+    The shipped val list is a subset of the test list, so selecting checkpoints on it
+    would leak into test; holding out part of train keeps test untouched.
+    """
+    n = len(SUNRGBDDataset(root=root, split="train", num_classes=num_classes, augment=False))
+    if not 0 < val_size < n:
+        raise ValueError(f"val_size must be in (0, {n}), got {val_size}")
+    perm = torch.randperm(n, generator=torch.Generator().manual_seed(seed)).tolist()
+    return sorted(perm[val_size:]), sorted(perm[:val_size])
+
+
 def make_sunrgbd_loaders(
     root: str | Path = _DEFAULT_ROOT,
     batch_size: int = 5,
@@ -332,9 +357,24 @@ def make_sunrgbd_loaders(
     num_classes: int = 37,
     image_size: Sequence[int] = DEFAULT_IMAGE_SIZE,
     val_split: Split = "val",
+    val_from_train: int = 0,
+    split_seed: int = 0,
     **dataset_kwargs,
 ) -> tuple[DataLoader, DataLoader]:
-    """Train and val loaders for Trainer(train_data, val_data)."""
+    """Train and val loaders for Trainer(train_data, val_data).
+
+    If val_from_train > 0, val is that many images held out of train (see
+    holdout_indices) instead of the shipped val list.
+    """
+    train_kwargs: dict = {}
+    val_kwargs: dict = {}
+    if val_from_train > 0:
+        train_idx, val_idx = holdout_indices(
+            root, num_classes, val_from_train, split_seed
+        )
+        train_kwargs["indices"] = train_idx
+        val_kwargs["indices"] = val_idx
+        val_split = "train"
     train_loader = make_sunrgbd_dataloader(
         root=root,
         split="train",
@@ -343,6 +383,7 @@ def make_sunrgbd_loaders(
         num_classes=num_classes,
         image_size=image_size,
         augment=True,
+        **train_kwargs,
         **dataset_kwargs,
     )
     val_loader = make_sunrgbd_dataloader(
@@ -355,6 +396,7 @@ def make_sunrgbd_loaders(
         augment=False,
         shuffle=False,
         drop_last=False,
+        **val_kwargs,
         **dataset_kwargs,
     )
     return train_loader, val_loader

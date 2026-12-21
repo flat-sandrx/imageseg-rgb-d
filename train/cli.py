@@ -21,6 +21,7 @@ from core import (
     DEFAULT_IMAGE_SIZE,
     IGNORE_INDEX,
     RedNet,
+    holdout_indices,
     make_sunrgbd_dataloader,
     make_sunrgbd_loaders,
     median_frequency_weights,
@@ -96,6 +97,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="metric for best checkpoint and early stopping (default: miou)",
     )
     parser.add_argument(
+        "--val-from-train",
+        type=int,
+        default=500,
+        help="hold out this many train images as val (the shipped val list is part of "
+        "test, so it would leak); 0 uses the shipped val list (default: 500)",
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help="continue from <out-dir>/last.pt if it exists (fresh start otherwise)",
@@ -161,6 +169,7 @@ def main(argv: list[str] | None = None) -> float:
         num_workers=args.workers,
         num_classes=args.num_classes,
         image_size=DEFAULT_IMAGE_SIZE,
+        val_from_train=args.val_from_train,
     )
     model = RedNet(
         name=args.backbone,
@@ -170,10 +179,16 @@ def main(argv: list[str] | None = None) -> float:
     class_weight = None
     if args.class_weights:
         logging.info("computing median-frequency class weights")
+        train_idx = None
+        if args.val_from_train > 0:
+            train_idx, _ = holdout_indices(
+                args.data_dir, args.num_classes, args.val_from_train
+            )
         class_weight = median_frequency_weights(
             root=args.data_dir,
             num_classes=args.num_classes,
             image_size=DEFAULT_IMAGE_SIZE,
+            indices=train_idx,
         )
     optimizer = torch.optim.SGD(
         model.parameters(),
