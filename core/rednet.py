@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Callable, List, Optional, Sequence, Union
+from typing import Any, Callable, List, Mapping, Optional, Sequence, Union
 
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch import Tensor
@@ -19,6 +20,7 @@ except ImportError:  # flat import when `core/` is on sys.path (e.g. notebooks)
 _DECODER_CHANNELS = (64, 64, 128, 256, 512)
 # Residual units per Trans1..Trans5.
 _DECODER_BLOCKS = (6, 4, 3, 3, 3)
+_IGNORE_INDEX = 255
 
 
 class RedNetEncoder(nn.Module):
@@ -313,3 +315,41 @@ class RedNet(nn.Module):
         self, rgb: Tensor, depth: Tensor
     ) -> Union[Tensor, tuple[Tensor, Tensor, Tensor, Tensor, Tensor]]:
         return self.decoder(self.encoder(rgb, depth))
+
+    def compute_loss(
+        self,
+        batch: Mapping[str, Tensor],
+        model_kwargs: dict[str, Any] | None = None,
+    ) -> Tensor:
+        """Pyramid-supervision CE on rgb/depth/label; eval uses the final map only."""
+        model_kwargs = model_kwargs or {}
+        ignore_index = int(model_kwargs.get("ignore_index", _IGNORE_INDEX))
+        class_weight = model_kwargs.get("class_weight")
+        label = batch["label"]
+        outputs = self(batch["rgb"], batch["depth"])
+        if not isinstance(outputs, tuple):
+            outputs = (outputs,)
+
+        loss = label.new_zeros((), dtype=torch.float32)
+        for logits in outputs:
+            target = label
+            if target.shape[-2:] != logits.shape[-2:]:
+                target = (
+                    F.interpolate(
+                        target.unsqueeze(1).float(),
+                        size=logits.shape[-2:],
+                        mode="nearest",
+                    )
+                    .squeeze(1)
+                    .long()
+                )
+            weight = None
+            if class_weight is not None:
+                weight = class_weight.to(device=logits.device, dtype=logits.dtype)
+            loss = loss + F.cross_entropy(
+                logits,
+                target,
+                weight=weight,
+                ignore_index=ignore_index,
+            )
+        return loss
